@@ -15,16 +15,25 @@ def get_version():
 
 __version__ = get_version() 
 
+def _is_public(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    # is_global also excludes shared address space (100.64.0.0/10), which
+    # is_private does not cover.
+    return ip_obj.is_global and not (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+    )
+
+
 def is_public_ip(ip: str) -> bool:
     try:
         ip_obj = ipaddress.ip_address(ip)
-        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
-            ip_obj = ip_obj.ipv4_mapped
-        # is_global also excludes shared address space (100.64.0.0/10), which
-        # is_private does not cover; multicast addresses can be "global".
-        return ip_obj.is_global and not ip_obj.is_multicast
     except ValueError:
         return False
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    return _is_public(ip_obj) and (mapped is None or _is_public(mapped))
 
 
 def matches_domain_whitelist(hostname: str, domain_whitelist: list[str]) -> bool:

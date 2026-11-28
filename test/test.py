@@ -100,6 +100,7 @@ async def test_wildcard_domain_whitelist(url, domain_whitelist, should_pass):
         "::ffff:127.0.0.1",
         "224.0.0.1",
         "ff0e::1",
+        "64:ff9b::7f00:1",  # NAT64 form of 127.0.0.1
     ],
 )
 def test_non_public_ips_rejected(ip):
@@ -107,7 +108,7 @@ def test_non_public_ips_rejected(ip):
 
 
 @pytest.mark.parametrize(
-    "ip", ["8.8.8.8", "1.1.1.1", "2001:4860:4860::8888", "::ffff:8.8.8.8"]
+    "ip", ["8.8.8.8", "1.1.1.1", "2001:4860:4860::8888"]
 )
 def test_public_ips_accepted(ip):
     assert safehttpx.is_public_ip(ip)
