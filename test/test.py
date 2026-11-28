@@ -1,3 +1,6 @@
+import asyncio
+
+import httpx2
 import pytest
 import safehttpx
 
@@ -86,3 +89,50 @@ async def test_wildcard_domain_whitelist(url, domain_whitelist, should_pass):
     else:
         with pytest.raises(ValueError, match=FAILED_VALIDATION_ERR_MESSAGE):
             await safehttpx.get(url, domain_whitelist=domain_whitelist)
+
+
+@pytest.mark.parametrize(
+    "ip",
+    [
+        "100.64.0.1",  # shared address space (RFC 6598), not covered by is_private
+        "100.127.255.254",
+        "::ffff:100.64.0.1",  # IPv4-mapped form of the same range
+        "::ffff:127.0.0.1",
+        "224.0.0.1",
+        "ff0e::1",
+        "64:ff9b::7f00:1",  # NAT64 form of 127.0.0.1
+    ],
+)
+def test_non_public_ips_rejected(ip):
+    assert not safehttpx.is_public_ip(ip)
+
+
+@pytest.mark.parametrize(
+    "ip", ["8.8.8.8", "1.1.1.1", "2001:4860:4860::8888"]
+)
+def test_public_ips_accepted(ip):
+    assert safehttpx.is_public_ip(ip)
+
+
+@pytest.mark.asyncio
+async def test_secure_transport_keeps_client_timeout():
+    # A server that accepts the connection but never answers.
+    done = asyncio.Event()
+
+    async def never_reply(reader, writer):
+        await done.wait()
+        writer.close()
+
+    server = await asyncio.start_server(never_reply, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        transport = safehttpx.AsyncSecureTransport("127.0.0.1")
+        async with httpx2.AsyncClient(transport=transport, timeout=0.5) as client:
+            with pytest.raises(httpx2.TimeoutException):
+                await asyncio.wait_for(
+                    client.get(f"http://example.com:{port}/"), timeout=5
+                )
+    finally:
+        done.set()
+        server.close()
+        await server.wait_closed()
