@@ -3,10 +3,9 @@ from contextlib import AsyncExitStack, ExitStack
 import ipaddress
 from pathlib import Path
 import socket
-import os
-from functools import lru_cache, wraps
-from typing import Any, Awaitable, Callable, Coroutine, Literal, T, Tuple
-from urllib.parse import quote
+import threading
+import time
+from typing import Any, Literal, Sequence
 
 import httpx2
 
@@ -76,54 +75,130 @@ def matches_domain_whitelist(hostname: str, domain_whitelist: list[str]) -> bool
     return False
 
 
-def lru_cache_async(maxsize: int = 256):
-    def decorator(
-        async_func: Callable[..., Coroutine[Any, Any, T]],
-    ) -> Callable[..., Awaitable[T]]:
-        @lru_cache(maxsize=maxsize)
-        @wraps(async_func)
-        def wrapper(*args: Any, **kwargs: Any) -> Awaitable[T]:
-            return asyncio.create_task(async_func(*args, **kwargs))
+GOOGLE_DNS_URL = "https://dns.google/resolve"
+# Answers from Google DNS are cached for their own TTL, but never longer than this.
+DNS_CACHE_MAX_TTL = 300
+DNS_CACHE_MAX_SIZE = 256
 
-        return wrapper
-
-    return decorator
+# hostname -> (time the entry expires, IP addresses). Failed lookups are not cached.
+_google_dns_cache: dict[str, tuple[float, tuple[str, ...]]] = {}
+_google_dns_cache_lock = threading.Lock()
 
 
-@lru_cache_async()
+def _get_cached_google_ips(hostname: str) -> tuple[str, ...] | None:
+    with _google_dns_cache_lock:
+        entry = _google_dns_cache.get(hostname)
+        if entry is None:
+            return None
+        if entry[0] <= time.monotonic():
+            del _google_dns_cache[hostname]
+            return None
+        return entry[1]
+
+
+def _cache_google_answers(hostname: str, answers: list[dict]) -> tuple[str, ...]:
+    ips = tuple(answer["data"] for answer in answers)
+    ttl = min([DNS_CACHE_MAX_TTL, *(answer.get("TTL", DNS_CACHE_MAX_TTL) for answer in answers)])
+    with _google_dns_cache_lock:
+        if len(_google_dns_cache) >= DNS_CACHE_MAX_SIZE and hostname not in _google_dns_cache:
+            # Drop the entry that expires first.
+            del _google_dns_cache[min(_google_dns_cache, key=lambda key: _google_dns_cache[key][0])]
+        _google_dns_cache[hostname] = (time.monotonic() + ttl, ips)
+    return ips
+
+
+def _answers(*responses: httpx2.Response) -> list[dict]:
+    answers = []
+    for response in responses:
+        response.raise_for_status()
+        # Only keep address records: a CNAME in the answer is not an IP address.
+        answers.extend(a for a in response.json().get("Answer", []) if a.get("type") in (1, 28))
+    return answers
+
+
 async def async_resolve_hostname_google(hostname: str) -> list[str]:
-    async with httpx2.AsyncClient() as client:
-        try:
-            response_v4 = await client.get(
-                f"https://dns.google/resolve?name={hostname}&type=A"
+    """
+    Returns the IP addresses that Google DNS has for `hostname`, or an empty list if
+    the lookup fails. Answers are cached for their TTL; failed lookups are not cached.
+    """
+    cached = _get_cached_google_ips(hostname)
+    if cached is not None:
+        return list(cached)
+    try:
+        async with httpx2.AsyncClient() as client:
+            responses = await asyncio.gather(
+                *(
+                    client.get(GOOGLE_DNS_URL, params={"name": hostname, "type": record_type})
+                    for record_type in ("A", "AAAA")
+                )
             )
-            response_v6 = await client.get(
-                f"https://dns.google/resolve?name={hostname}&type=AAAA"
-            )
-
-            ips = []
-            for response in [response_v4.json(), response_v6.json()]:
-                ips.extend([answer["data"] for answer in response.get("Answer", [])])
-            return ips
-        except Exception:
-            return []
+        return list(_cache_google_answers(hostname, _answers(*responses)))
+    except Exception:
+        return []
 
 
-@lru_cache(maxsize=256)
 def resolve_hostname_google(hostname: str) -> tuple[str, ...]:
-    with httpx2.Client() as client:
-        try:
-            ips = []
-            for record_type in ("A", "AAAA"):
-                response = client.get(
-                    f"https://dns.google/resolve?name={quote(hostname)}&type={record_type}"
-                )
-                ips.extend(
-                    answer["data"] for answer in response.json().get("Answer", [])
-                )
-            return tuple(ips)
-        except Exception:
-            return ()
+    """Synchronous version of `async_resolve_hostname_google`."""
+    cached = _get_cached_google_ips(hostname)
+    if cached is not None:
+        return cached
+    try:
+        with httpx2.Client() as client:
+            responses = [
+                client.get(GOOGLE_DNS_URL, params={"name": hostname, "type": record_type})
+                for record_type in ("A", "AAAA")
+            ]
+        return _cache_google_answers(hostname, _answers(*responses))
+    except Exception:
+        return ()
+
+
+def _public_ips(addrinfo: list) -> list[str]:
+    ips = []
+    for family, _, _, _, sockaddr in addrinfo:
+        ip_address = sockaddr[0]
+        if (
+            family in (socket.AF_INET, socket.AF_INET6)
+            and is_public_ip(ip_address)
+            and ip_address not in ips
+        ):
+            ips.append(ip_address)
+    return ips
+
+
+def resolve_public_ips(hostname: str) -> list[str]:
+    """
+    Returns every public IP address that `hostname` resolves to, in the order the
+    resolver gave them, or raises a ValueError if there is none. The local resolver
+    is asked first, and Google DNS only if it returns no public address.
+    """
+    try:
+        addrinfo = socket.getaddrinfo(hostname, None)
+    except socket.gaierror as e:
+        raise ValueError(f"Unable to resolve hostname {hostname}: {e}") from e
+
+    ips = _public_ips(addrinfo)
+    if not ips:
+        ips = [ip for ip in resolve_hostname_google(hostname) if is_public_ip(ip)]
+    if not ips:
+        raise ValueError(f"Hostname {hostname} failed validation")
+    return ips
+
+
+async def async_resolve_public_ips(hostname: str) -> list[str]:
+    """Asynchronous version of `resolve_public_ips`."""
+    try:
+        loop = asyncio.get_event_loop()
+        addrinfo = await loop.getaddrinfo(hostname, None)
+    except socket.gaierror as e:
+        raise ValueError(f"Unable to resolve hostname {hostname}: {e}") from e
+
+    ips = _public_ips(addrinfo)
+    if not ips:
+        ips = [ip for ip in await async_resolve_hostname_google(hostname) if is_public_ip(ip)]
+    if not ips:
+        raise ValueError(f"Hostname {hostname} failed validation")
+    return ips
 
 
 def validate_url(hostname: str) -> str:
@@ -131,61 +206,57 @@ def validate_url(hostname: str) -> str:
     Synchronous version of `async_validate_url`. Returns a public IP address that
     `hostname` resolves to, or raises a ValueError if there is none.
     """
-    try:
-        addrinfo = socket.getaddrinfo(hostname, None)
-    except socket.gaierror as e:
-        raise ValueError(f"Unable to resolve hostname {hostname}: {e}") from e
-
-    for family, _, _, _, sockaddr in addrinfo:
-        ip_address = sockaddr[0]
-        if family in (socket.AF_INET, socket.AF_INET6) and is_public_ip(ip_address):
-            return ip_address
-
-    for ip_address in resolve_hostname_google(hostname):
-        if is_public_ip(ip_address):
-            return ip_address
-
-    raise ValueError(f"Hostname {hostname} failed validation")
+    return resolve_public_ips(hostname)[0]
 
 
 async def async_validate_url(hostname: str) -> str:
-    try:
-        loop = asyncio.get_event_loop()
-        addrinfo = await loop.getaddrinfo(hostname, None)
-    except socket.gaierror as e:
-        raise ValueError(f"Unable to resolve hostname {hostname}: {e}") from e
-
-    for family, _, _, _, sockaddr in addrinfo:
-        ip_address = sockaddr[0]
-        if family in (socket.AF_INET, socket.AF_INET6) and is_public_ip(ip_address):
-            return ip_address
-
-    for ip_address in await async_resolve_hostname_google(hostname):
-        if is_public_ip(ip_address):
-            return ip_address
-
-    raise ValueError(f"Hostname {hostname} failed validation")
+    return (await async_resolve_public_ips(hostname))[0]
 
 
-def _pin_request_to_ip(request: httpx2.Request, verified_ip: str) -> httpx2.URL:
+def _pin_request_to_ip(request: httpx2.Request, url: httpx2.URL, verified_ip: str) -> None:
     # Connect to the IP address that was validated, rather than resolving the
     # hostname a second time, while keeping the Host header and TLS server name.
-    original_url = request.url
-    request.url = original_url.copy_with(host=verified_ip)
-    request.headers["Host"] = original_url.netloc.decode("ascii")
-    request.extensions = {**request.extensions, "sni_hostname": original_url.host}
-    return original_url
+    request.url = url.copy_with(host=verified_ip)
+    request.headers["Host"] = url.netloc.decode("ascii")
+    request.extensions = {**request.extensions, "sni_hostname": url.host}
+
+
+def _as_ip_list(verified_ip: str | Sequence[str]) -> list[str]:
+    verified_ips = [verified_ip] if isinstance(verified_ip, str) else list(verified_ip)
+    if not verified_ips:
+        raise ValueError("At least one verified IP address is required")
+    return verified_ips
+
+
+# How many of a hostname's public IP addresses get() and get_sync() try to connect to.
+MAX_IPS_TO_TRY = 3
+
+# Errors that mean no connection was made, so that it is safe to try the next address.
+_CONNECT_ERRORS = (httpx2.ConnectError, httpx2.ConnectTimeout)
 
 
 class AsyncSecureTransport(httpx2.AsyncHTTPTransport):
-    def __init__(self, verified_ip: str):
-        self.verified_ip = verified_ip
+    """
+    A transport that connects to `verified_ip` instead of resolving the hostname of
+    the request. If several IP addresses are given, they are tried in order until a
+    connection can be made.
+    """
+
+    def __init__(self, verified_ip: str | Sequence[str]):
+        self.verified_ips = _as_ip_list(verified_ip)
+        self.verified_ip = self.verified_ips[0]
         super().__init__()
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
-        original_url = _pin_request_to_ip(request, self.verified_ip)
+        original_url = request.url
         try:
-            return await super().handle_async_request(request)
+            for index, verified_ip in enumerate(self.verified_ips):
+                _pin_request_to_ip(request, original_url, verified_ip)
+                try:
+                    return await super().handle_async_request(request)
+                except _CONNECT_ERRORS:
+                    if index == len(self.verified_ips) - 1:
+                        raise
         finally:
             request.url = original_url
 
@@ -193,14 +264,21 @@ class AsyncSecureTransport(httpx2.AsyncHTTPTransport):
 class SecureTransport(httpx2.HTTPTransport):
     """Synchronous version of `AsyncSecureTransport`."""
 
-    def __init__(self, verified_ip: str):
-        self.verified_ip = verified_ip
+    def __init__(self, verified_ip: str | Sequence[str]):
+        self.verified_ips = _as_ip_list(verified_ip)
+        self.verified_ip = self.verified_ips[0]
         super().__init__()
 
     def handle_request(self, request: httpx2.Request) -> httpx2.Response:
-        original_url = _pin_request_to_ip(request, self.verified_ip)
+        original_url = request.url
         try:
-            return super().handle_request(request)
+            for index, verified_ip in enumerate(self.verified_ips):
+                _pin_request_to_ip(request, original_url, verified_ip)
+                try:
+                    return super().handle_request(request)
+                except _CONNECT_ERRORS:
+                    if index == len(self.verified_ips) - 1:
+                        raise
         finally:
             request.url = original_url
 
@@ -300,9 +378,9 @@ async def get(
         unvalidated_client = None
         for _ in range(max_redirects + 1):
             if _needs_validation(current_url.host, domain_whitelist, _transport):
-                verified_ip = await async_validate_url(current_url.host)
+                verified_ips = await async_resolve_public_ips(current_url.host)
                 client = await stack.enter_async_context(
-                    httpx2.AsyncClient(transport=AsyncSecureTransport(verified_ip))
+                    httpx2.AsyncClient(transport=AsyncSecureTransport(verified_ips[:MAX_IPS_TO_TRY]))
                 )
             else:
                 if unvalidated_client is None:
@@ -351,9 +429,9 @@ def get_sync(
         unvalidated_client = None
         for _ in range(max_redirects + 1):
             if _needs_validation(current_url.host, domain_whitelist, _transport):
-                verified_ip = validate_url(current_url.host)
+                verified_ips = resolve_public_ips(current_url.host)
                 client = stack.enter_context(
-                    httpx2.Client(transport=SecureTransport(verified_ip))
+                    httpx2.Client(transport=SecureTransport(verified_ips[:MAX_IPS_TO_TRY]))
                 )
             else:
                 if unvalidated_client is None:

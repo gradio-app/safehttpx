@@ -1,6 +1,7 @@
 import asyncio
 import gzip
 import json
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -223,7 +224,8 @@ def test_non_http_schemes_rejected(url):
 
 # The tests below run offline against a local server. Hostname validation is
 # replaced so that "public.test" and "other.test" count as public hosts served
-# by the local server, while every other hostname fails validation.
+# by the local server, "fallback.test" has an unreachable address listed before the
+# server's, and every other hostname fails validation.
 
 BODY = b"x" * 5000
 
@@ -281,16 +283,19 @@ def local_server(monkeypatch):
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
 
-    def fake_validate(hostname):
+    def fake_resolve(hostname):
         if hostname in ("public.test", "other.test"):
-            return "127.0.0.1"
+            return ["127.0.0.1"]
+        if hostname == "fallback.test":
+            # The first address refuses connections, the second one is the server.
+            return ["127.0.0.2", "127.0.0.1"]
         raise ValueError(f"Hostname {hostname} failed validation")
 
-    async def fake_async_validate(hostname):
-        return fake_validate(hostname)
+    async def fake_async_resolve(hostname):
+        return fake_resolve(hostname)
 
-    monkeypatch.setattr(safehttpx, "validate_url", fake_validate)
-    monkeypatch.setattr(safehttpx, "async_validate_url", fake_async_validate)
+    monkeypatch.setattr(safehttpx, "resolve_public_ips", fake_resolve)
+    monkeypatch.setattr(safehttpx, "async_resolve_public_ips", fake_async_resolve)
     try:
         yield f"http://public.test:{server.server_address[1]}"
     finally:
@@ -413,3 +418,147 @@ def test_client_timeout_kept_sync():
         done.set()
         server.shutdown()
         server.server_close()
+
+
+def test_falls_back_to_next_ip_when_connection_fails(local_server, fetch):
+    url = local_server.replace("public.test", "fallback.test")
+    response = fetch(f"{url}/ok", timeout=httpx2.Timeout(5, connect=1))
+    assert response.content == BODY
+    assert response.url == f"{url}/ok"
+
+
+def test_connection_error_raised_when_every_ip_fails():
+    transport = safehttpx.SecureTransport(["127.0.0.2", "127.0.0.3"])
+    with httpx2.Client(transport=transport, timeout=httpx2.Timeout(5, connect=1)) as client:
+        with pytest.raises((httpx2.ConnectError, httpx2.ConnectTimeout)):
+            client.get("http://example.com:9/")
+
+
+def test_secure_transport_requires_an_ip():
+    with pytest.raises(ValueError):
+        safehttpx.SecureTransport([])
+    assert safehttpx.SecureTransport("8.8.8.8").verified_ips == ["8.8.8.8"]
+    assert safehttpx.AsyncSecureTransport(["8.8.8.8", "1.1.1.1"]).verified_ip == "8.8.8.8"
+
+
+def _addrinfo(*ips):
+    return [
+        (socket.AF_INET6 if ":" in ip else socket.AF_INET, None, None, "", (ip, 0))
+        for ip in ips
+    ]
+
+
+def test_resolve_public_ips_keeps_order_and_drops_non_public(monkeypatch):
+    resolved = _addrinfo("10.0.0.1", "8.8.8.8", "8.8.8.8", "2001:4860:4860::8888", "100.64.0.1")
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: resolved)
+    assert safehttpx.resolve_public_ips("example.test") == ["8.8.8.8", "2001:4860:4860::8888"]
+    assert safehttpx.validate_url("example.test") == "8.8.8.8"
+
+
+@pytest.fixture
+def google_dns(monkeypatch):
+    """Replaces Google DNS with a local stand-in and records the lookups it gets."""
+    safehttpx._google_dns_cache.clear()
+    state = {"calls": [], "fail": False, "answers": [], "now": 1000.0}
+
+    def respond(request):
+        state["calls"].append(dict(request.url.params))
+        if state["fail"]:
+            raise httpx2.ConnectError("Google DNS is unreachable")
+        record_type = {"A": 1, "AAAA": 28}[request.url.params["type"]]
+        answers = [a for a in state["answers"] if a["type"] in (record_type, 5)]
+        return httpx2.Response(200, json={"Status": 0, "Answer": answers})
+
+    real_client, real_async_client = httpx2.Client, httpx2.AsyncClient
+    monkeypatch.setattr(
+        httpx2, "Client", lambda **kw: real_client(transport=httpx2.MockTransport(respond))
+    )
+    monkeypatch.setattr(
+        httpx2,
+        "AsyncClient",
+        lambda **kw: real_async_client(transport=httpx2.MockTransport(respond)),
+    )
+    monkeypatch.setattr(safehttpx.time, "monotonic", lambda: state["now"])
+    # The local resolver only knows a private address, so Google DNS is consulted.
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: _addrinfo("10.0.0.1"))
+    yield state
+    safehttpx._google_dns_cache.clear()
+
+
+@pytest.fixture(params=["sync", "async"])
+def resolve(request):
+    def _resolve(hostname):
+        if request.param == "sync":
+            return list(safehttpx.resolve_hostname_google(hostname))
+        return asyncio.run(safehttpx.async_resolve_hostname_google(hostname))
+
+    return _resolve
+
+
+def test_google_dns_answer_is_cached_until_its_ttl(google_dns, resolve):
+    google_dns["answers"] = [
+        {"name": "a.test.", "type": 5, "TTL": 30, "data": "cdn.a.test."},
+        {"name": "cdn.a.test.", "type": 1, "TTL": 60, "data": "8.8.8.8"},
+        {"name": "cdn.a.test.", "type": 28, "TTL": 90, "data": "2001:4860:4860::8888"},
+    ]
+    # CNAME records are not addresses and are left out.
+    assert resolve("a.test") == ["8.8.8.8", "2001:4860:4860::8888"]
+    assert len(google_dns["calls"]) == 2
+
+    google_dns["now"] += 59
+    assert resolve("a.test") == ["8.8.8.8", "2001:4860:4860::8888"]
+    assert len(google_dns["calls"]) == 2
+
+    google_dns["answers"] = [{"name": "a.test.", "type": 1, "TTL": 60, "data": "1.1.1.1"}]
+    google_dns["now"] += 2
+    assert resolve("a.test") == ["1.1.1.1"]
+    assert len(google_dns["calls"]) == 4
+
+
+def test_google_dns_ttl_is_capped(google_dns, resolve):
+    google_dns["answers"] = [{"name": "a.test.", "type": 1, "TTL": 86400, "data": "8.8.8.8"}]
+    resolve("a.test")
+    google_dns["now"] += safehttpx.DNS_CACHE_MAX_TTL + 1
+    resolve("a.test")
+    assert len(google_dns["calls"]) == 4
+
+
+def test_failed_google_dns_lookup_is_not_cached(google_dns, resolve):
+    google_dns["answers"] = [{"name": "a.test.", "type": 1, "TTL": 60, "data": "8.8.8.8"}]
+    google_dns["fail"] = True
+    assert resolve("a.test") == []
+    google_dns["fail"] = False
+    assert resolve("a.test") == ["8.8.8.8"]
+
+
+def test_google_dns_cache_is_bounded(google_dns, monkeypatch):
+    monkeypatch.setattr(safehttpx, "DNS_CACHE_MAX_SIZE", 3)
+    google_dns["answers"] = [{"name": "x.", "type": 1, "TTL": 60, "data": "8.8.8.8"}]
+    for index in range(5):
+        google_dns["now"] += 1
+        safehttpx.resolve_hostname_google(f"host{index}.test")
+    assert sorted(safehttpx._google_dns_cache) == ["host2.test", "host3.test", "host4.test"]
+
+
+def test_cancelled_google_dns_lookup_does_not_break_later_lookups(google_dns):
+    google_dns["answers"] = [{"name": "a.test.", "type": 1, "TTL": 60, "data": "8.8.8.8"}]
+
+    async def main():
+        task = asyncio.ensure_future(safehttpx.async_resolve_hostname_google("a.test"))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return await safehttpx.async_resolve_hostname_google("a.test")
+
+    assert asyncio.run(main()) == ["8.8.8.8"]
+
+
+def test_hostname_resolved_through_google_dns(google_dns):
+    google_dns["answers"] = [{"name": "a.test.", "type": 1, "TTL": 60, "data": "8.8.8.8"}]
+    assert safehttpx.resolve_public_ips("a.test") == ["8.8.8.8"]
+    assert asyncio.run(safehttpx.async_resolve_public_ips("a.test")) == ["8.8.8.8"]
+
+    google_dns["answers"] = [{"name": "b.test.", "type": 1, "TTL": 60, "data": "192.168.0.1"}]
+    with pytest.raises(ValueError, match=FAILED_VALIDATION_ERR_MESSAGE):
+        safehttpx.resolve_public_ips("b.test")

@@ -102,6 +102,12 @@ Set `max_bytes` to stop reading a response whose body is larger than you expect.
 await sh.get("https://huggingface.co", max_bytes=10 * 1024 * 1024)
 ```
 
+### DNS Resolution
+
+A hostname is resolved with the local resolver first. Only if that returns no public address is Google DNS asked, which covers servers whose own DNS maps public hostnames to internal addresses. Answers from Google DNS are cached for their TTL (at most 5 minutes), and failed lookups are not cached.
+
+If a hostname has several public IP addresses, `sh.get()` and `sh.get_sync()` try up to three of them in order until a connection can be made, so one unreachable address does not fail the request.
+
 ### Custom Transports (Advanced)
 
 If you know what you are doing, and what to pass in a custom instance of
