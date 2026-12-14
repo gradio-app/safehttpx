@@ -3,7 +3,7 @@ name: Publish to PyPI
 on:
   push:
     branches:
-      - main
+      - 0.1.x
     paths:
       - 'safehttpx/version.txt'
 

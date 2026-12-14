@@ -25,7 +25,7 @@ homepage = "https://github.com/gradio-app/safehttpx"
 repository = "https://github.com/gradio-app/safehttpx"
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "pytest-asyncio"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["safehttpx"]

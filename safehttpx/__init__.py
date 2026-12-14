@@ -1,10 +1,12 @@
 import asyncio
+from contextlib import AsyncExitStack, ExitStack
 import ipaddress
 from pathlib import Path
 import socket
 import os
 from functools import lru_cache, wraps
 from typing import Any, Awaitable, Callable, Coroutine, Literal, T, Tuple
+from urllib.parse import quote
 
 import httpx
 
@@ -15,18 +17,46 @@ def get_version():
 
 __version__ = get_version() 
 
+# Ranges that are not publicly routable but that the `ipaddress` flags below
+# either miss (e.g. 100.64.0.0/10) or only cover on some Python versions.
+_NON_PUBLIC_NETWORKS = [
+    ipaddress.ip_network(network)
+    for network in (
+        "0.0.0.0/8",  # "this network" (RFC 791)
+        "100.64.0.0/10",  # shared address space / CGNAT (RFC 6598)
+        "192.0.0.0/24",  # IETF protocol assignments (RFC 6890)
+        "192.88.99.0/24",  # 6to4 relay anycast (RFC 3068, deprecated by RFC 7526)
+        "198.18.0.0/15",  # benchmarking (RFC 2544)
+        "240.0.0.0/4",  # reserved (RFC 1112), includes the broadcast address
+        "64:ff9b::/96",  # NAT64 (RFC 6052), embeds an IPv4 address
+        "64:ff9b:1::/48",  # local-use NAT64 (RFC 8215)
+        "2001::/32",  # Teredo (RFC 4380), embeds IPv4 addresses
+        "2002::/16",  # 6to4 (RFC 3056), embeds an IPv4 address
+    )
+]
+
+
 def is_public_ip(ip: str) -> bool:
     try:
         ip_obj = ipaddress.ip_address(ip)
-        return not (
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-        )
     except ValueError:
         return False
+    # An IPv4-mapped IPv6 address (::ffff:a.b.c.d) connects to the IPv4 address
+    # it embeds, so classify that address instead.
+    ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
+    if any(
+        ip_obj.version == network.version and ip_obj in network
+        for network in _NON_PUBLIC_NETWORKS
+    ):
+        return False
+    return ip_obj.is_global and not (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
 
 
 def matches_domain_whitelist(hostname: str, domain_whitelist: list[str]) -> bool:
@@ -79,6 +109,45 @@ async def async_resolve_hostname_google(hostname: str) -> list[str]:
             return []
 
 
+@lru_cache(maxsize=256)
+def resolve_hostname_google(hostname: str) -> tuple[str, ...]:
+    with httpx.Client() as client:
+        try:
+            ips = []
+            for record_type in ("A", "AAAA"):
+                response = client.get(
+                    f"https://dns.google/resolve?name={quote(hostname)}&type={record_type}"
+                )
+                ips.extend(
+                    answer["data"] for answer in response.json().get("Answer", [])
+                )
+            return tuple(ips)
+        except Exception:
+            return ()
+
+
+def validate_url(hostname: str) -> str:
+    """
+    Synchronous version of `async_validate_url`. Returns a public IP address that
+    `hostname` resolves to, or raises a ValueError if there is none.
+    """
+    try:
+        addrinfo = socket.getaddrinfo(hostname, None)
+    except socket.gaierror as e:
+        raise ValueError(f"Unable to resolve hostname {hostname}: {e}") from e
+
+    for family, _, _, _, sockaddr in addrinfo:
+        ip_address = sockaddr[0]
+        if family in (socket.AF_INET, socket.AF_INET6) and is_public_ip(ip_address):
+            return ip_address
+
+    for ip_address in resolve_hostname_google(hostname):
+        if is_public_ip(ip_address):
+            return ip_address
+
+    raise ValueError(f"Hostname {hostname} failed validation")
+
+
 async def async_validate_url(hostname: str) -> str:
     try:
         loop = asyncio.get_event_loop()
@@ -98,27 +167,118 @@ async def async_validate_url(hostname: str) -> str:
     raise ValueError(f"Hostname {hostname} failed validation")
 
 
+def _pin_request_to_ip(request: httpx.Request, verified_ip: str) -> httpx.URL:
+    # Connect to the IP address that was validated, rather than resolving the
+    # hostname a second time, while keeping the Host header and TLS server name.
+    original_url = request.url
+    request.url = original_url.copy_with(host=verified_ip)
+    request.headers["Host"] = original_url.netloc.decode("ascii")
+    request.extensions = {**request.extensions, "sni_hostname": original_url.host}
+    return original_url
+
+
 class AsyncSecureTransport(httpx.AsyncHTTPTransport):
     def __init__(self, verified_ip: str):
         self.verified_ip = verified_ip
         super().__init__()
 
-    async def handle_async_request(
-        self,
-        request: httpx.Request
-    ) -> Tuple[int, bytes, bytes, httpx.Headers]:
-        original_url = request.url
-        original_host = original_url.host
-        new_url = original_url.copy_with(host=self.verified_ip)
-        request.url = new_url
-        request.headers['Host'] = original_host
-        request.extensions = {"sni_hostname": original_host}
-        return await super().handle_async_request(request)
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        original_url = _pin_request_to_ip(request, self.verified_ip)
+        try:
+            return await super().handle_async_request(request)
+        finally:
+            request.url = original_url
+
+
+class SecureTransport(httpx.HTTPTransport):
+    """Synchronous version of `AsyncSecureTransport`."""
+
+    def __init__(self, verified_ip: str):
+        self.verified_ip = verified_ip
+        super().__init__()
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        original_url = _pin_request_to_ip(request, self.verified_ip)
+        try:
+            return super().handle_request(request)
+        finally:
+            request.url = original_url
+
+
+DEFAULT_MAX_REDIRECTS = 10
+
+# Headers that must not be forwarded when a redirect leads to a different origin.
+_CREDENTIAL_HEADERS = ("authorization", "proxy-authorization", "cookie")
+
+
+def _parse_url(url: str | httpx.URL) -> httpx.URL:
+    parsed_url = httpx.URL(url)
+    if parsed_url.scheme not in ("http", "https"):
+        raise ValueError(f"URL {url} must use the http or https scheme")
+    if not parsed_url.host:
+        raise ValueError(f"URL {url} does not have a valid hostname")
+    return parsed_url
+
+
+def _needs_validation(
+    hostname: str, domain_whitelist: list[str] | None, _transport: Any
+) -> bool:
+    if _transport or _transport is False:
+        return False
+    return not matches_domain_whitelist(hostname, domain_whitelist or [])
+
+
+def _too_large(max_bytes: int) -> ValueError:
+    return ValueError(f"Response body is larger than the limit of {max_bytes} bytes")
+
+
+def _check_content_length(response: httpx.Response, max_bytes: int) -> None:
+    content_length = response.headers.get("content-length", "")
+    if content_length.isdigit() and int(content_length) > max_bytes:
+        raise _too_large(max_bytes)
+
+
+def _check_size(size: int, max_bytes: int) -> None:
+    if size > max_bytes:
+        raise _too_large(max_bytes)
+
+
+def _redirect_target(
+    response: httpx.Response, url: httpx.URL, kwargs: dict[str, Any]
+) -> tuple[httpx.URL, dict[str, Any]]:
+    """
+    Returns the URL a redirect response points to, along with the keyword arguments
+    to use for the next request.
+    """
+    next_url = _parse_url(url.join(response.headers["location"]))
+    same_origin = (url.scheme, url.host, url.port) == (
+        next_url.scheme,
+        next_url.host,
+        next_url.port,
+    )
+    if not same_origin:
+        kwargs = {k: v for k, v in kwargs.items() if k not in ("auth", "cookies")}
+        if kwargs.get("headers") is not None:
+            headers = httpx.Headers(kwargs["headers"])
+            for name in _CREDENTIAL_HEADERS:
+                headers.pop(name, None)
+            kwargs["headers"] = headers
+    # The query string of the original request only applies to the first URL.
+    kwargs = {k: v for k, v in kwargs.items() if k != "params"}
+    return next_url, kwargs
+
+
+def _too_many_redirects(url: Any, max_redirects: int) -> ValueError:
+    return ValueError(f"URL {url} exceeded the limit of {max_redirects} redirects")
+
 
 async def get(
     url: str,
     domain_whitelist: list[str] | None = None,
     _transport: httpx.AsyncBaseTransport | Literal[False] | None = None,
+    follow_redirects: bool = False,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    max_bytes: int | None = None,
     **kwargs,
 ) -> httpx.Response:
     """
@@ -130,22 +290,93 @@ async def get(
     - url (str): The URL to make a GET request to.
     - domain_whitelist (list[str] | None): A list of domains to whitelist, which will not use a secure transport. Supports wildcard subdomains with "*.domain.com" format (asterisk must be at the beginning).
     - _transport (httpx.AsyncBaseTransport | Literal[False] | None): A custom transport to use for the request. Takes precedence over domain_whitelist. Set to False to use no transport.
+    - follow_redirects (bool): Whether to follow redirects. Every URL in the redirect chain is validated in the same way as the original URL, so a public URL cannot redirect to an internal one. Defaults to False.
+    - max_redirects (int): The maximum number of redirects to follow.
+    - max_bytes (int | None): If set, a ValueError is raised if the response body is larger than this many bytes, without reading the rest of the body.
     - **kwargs: Additional keyword arguments to pass to the httpx.AsyncClient.get() function.
     """
-    parsed_url = httpx.URL(url)
-    hostname = parsed_url.host
-    if not hostname:
-        raise ValueError(f"URL {url} does not have a valid hostname")
-    if domain_whitelist is None:
-        domain_whitelist = []
+    current_url = _parse_url(url)
+    async with AsyncExitStack() as stack:
+        unvalidated_client = None
+        for _ in range(max_redirects + 1):
+            if _needs_validation(current_url.host, domain_whitelist, _transport):
+                verified_ip = await async_validate_url(current_url.host)
+                client = await stack.enter_async_context(
+                    httpx.AsyncClient(transport=AsyncSecureTransport(verified_ip))
+                )
+            else:
+                if unvalidated_client is None:
+                    unvalidated_client = await stack.enter_async_context(
+                        httpx.AsyncClient(transport=_transport or None)
+                    )
+                client = unvalidated_client
 
-    if _transport:
-        transport = _transport
-    elif _transport is False or matches_domain_whitelist(hostname, domain_whitelist):
-        transport = None
-    else:
-        verified_ip = await async_validate_url(hostname)
-        transport = AsyncSecureTransport(verified_ip)
+            response = await stack.enter_async_context(
+                client.stream("GET", current_url, follow_redirects=False, **kwargs)
+            )
+            if follow_redirects and response.has_redirect_location:
+                current_url, kwargs = _redirect_target(response, current_url, kwargs)
+                continue
+            if max_bytes is None:
+                await response.aread()
+            else:
+                _check_content_length(response, max_bytes)
+                chunks, size = [], 0
+                async for chunk in response.aiter_bytes():
+                    chunks.append(chunk)
+                    size += len(chunk)
+                    _check_size(size, max_bytes)
+                response._content = b"".join(chunks)
+            return response
+    raise _too_many_redirects(url, max_redirects)
 
-    async with httpx.AsyncClient(transport=transport) as client:
-        return await client.get(url, follow_redirects=False, **kwargs)
+
+def get_sync(
+    url: str,
+    domain_whitelist: list[str] | None = None,
+    _transport: httpx.BaseTransport | Literal[False] | None = None,
+    follow_redirects: bool = False,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    max_bytes: int | None = None,
+    **kwargs,
+) -> httpx.Response:
+    """
+    Synchronous version of `get()`, for code that does not run in an event loop. It
+    takes the same parameters, except that a custom `_transport` must be an instance
+    of httpx.BaseTransport, and additional keyword arguments are passed to the
+    httpx.Client.get() function.
+    """
+    current_url = _parse_url(url)
+    with ExitStack() as stack:
+        unvalidated_client = None
+        for _ in range(max_redirects + 1):
+            if _needs_validation(current_url.host, domain_whitelist, _transport):
+                verified_ip = validate_url(current_url.host)
+                client = stack.enter_context(
+                    httpx.Client(transport=SecureTransport(verified_ip))
+                )
+            else:
+                if unvalidated_client is None:
+                    unvalidated_client = stack.enter_context(
+                        httpx.Client(transport=_transport or None)
+                    )
+                client = unvalidated_client
+
+            response = stack.enter_context(
+                client.stream("GET", current_url, follow_redirects=False, **kwargs)
+            )
+            if follow_redirects and response.has_redirect_location:
+                current_url, kwargs = _redirect_target(response, current_url, kwargs)
+                continue
+            if max_bytes is None:
+                response.read()
+            else:
+                _check_content_length(response, max_bytes)
+                chunks, size = [], 0
+                for chunk in response.iter_bytes():
+                    chunks.append(chunk)
+                    size += len(chunk)
+                    _check_size(size, max_bytes)
+                response._content = b"".join(chunks)
+            return response
+    raise _too_many_redirects(url, max_redirects)
