@@ -1,3 +1,6 @@
+import asyncio
+
+import httpx2
 import pytest
 import safehttpx
 
@@ -159,3 +162,27 @@ def test_public_ips_accepted(ip):
 async def test_non_public_ip_urls_fail(url):
     with pytest.raises(ValueError, match=FAILED_VALIDATION_ERR_MESSAGE):
         await safehttpx.get(url)
+
+
+@pytest.mark.asyncio
+async def test_secure_transport_keeps_client_timeout():
+    # A server that accepts the connection but never answers.
+    done = asyncio.Event()
+
+    async def never_reply(reader, writer):
+        await done.wait()
+        writer.close()
+
+    server = await asyncio.start_server(never_reply, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        transport = safehttpx.AsyncSecureTransport("127.0.0.1")
+        async with httpx2.AsyncClient(transport=transport, timeout=0.5) as client:
+            with pytest.raises(httpx2.TimeoutException):
+                await asyncio.wait_for(
+                    client.get(f"http://example.com:{port}/"), timeout=5
+                )
+    finally:
+        done.set()
+        server.close()
+        await server.wait_closed()

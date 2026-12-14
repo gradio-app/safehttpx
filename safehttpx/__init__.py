@@ -140,7 +140,7 @@ class AsyncSecureTransport(httpx2.AsyncHTTPTransport):
         new_url = original_url.copy_with(host=self.verified_ip)
         request.url = new_url
         request.headers['Host'] = original_host
-        request.extensions = {"sni_hostname": original_host}
+        request.extensions = {**request.extensions, "sni_hostname": original_host}
         return await super().handle_async_request(request)
 
 async def get(
