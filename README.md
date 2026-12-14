@@ -69,10 +69,44 @@ await sh.get("https://huggingface.co", domain_whitelist=PUBLIC_HOSTNAME_WHITELIS
 >>> <Response [200 OK]>
 ```
 
+### Synchronous Requests
+
+If your code does not run in an event loop, use `sh.get_sync()`. It takes the same parameters as `sh.get()` and returns an `httpx2.Response`:
+
+```py
+import safehttpx as sh
+
+sh.get_sync("https://huggingface.co")
+>>> <Response [200 OK]>
+
+sh.get_sync("http://127.0.0.1")
+>>> ValueError: Hostname 127.0.0.1 failed validation
+```
+
+### Following Redirects
+
+By default, redirects are not followed. Set `follow_redirects=True` to follow them. Every URL in the redirect chain is validated in the same way as the original URL, so a public URL cannot redirect the request to an internal address:
+
+```py
+await sh.get("https://google.com", follow_redirects=True)
+>>> <Response [200 OK]>
+```
+
+Use `max_redirects` (default: 10) to change how many redirects are followed. Credentials (the `Authorization` and `Cookie` headers, `auth` and `cookies`) are not forwarded when a redirect leads to a different origin.
+
+### Limiting the Response Size
+
+Set `max_bytes` to stop reading a response whose body is larger than you expect. A `ValueError` is raised as soon as the limit is exceeded:
+
+```py
+await sh.get("https://huggingface.co", max_bytes=10 * 1024 * 1024)
+```
+
 ### Custom Transports (Advanced)
 
 If you know what you are doing, and what to pass in a custom instance of
-`httpx2.AsyncBaseTransport`, you can use the `_transport` parameter in `sh.get()`. Setting
+`httpx2.AsyncBaseTransport`, you can use the `_transport` parameter in `sh.get()` (or an
+instance of `httpx2.BaseTransport` in `sh.get_sync()`). Setting
 this to `False` explicitly will use no secure transport (effectively 
 making `sh.get` equivalent to `httpx2.AsyncClient.get()`).
 
