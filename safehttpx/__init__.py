@@ -15,18 +15,46 @@ def get_version():
 
 __version__ = get_version() 
 
+# Ranges that are not publicly routable but that the `ipaddress` flags below
+# either miss (e.g. 100.64.0.0/10) or only cover on some Python versions.
+_NON_PUBLIC_NETWORKS = [
+    ipaddress.ip_network(network)
+    for network in (
+        "0.0.0.0/8",  # "this network" (RFC 791)
+        "100.64.0.0/10",  # shared address space / CGNAT (RFC 6598)
+        "192.0.0.0/24",  # IETF protocol assignments (RFC 6890)
+        "192.88.99.0/24",  # 6to4 relay anycast (RFC 3068, deprecated by RFC 7526)
+        "198.18.0.0/15",  # benchmarking (RFC 2544)
+        "240.0.0.0/4",  # reserved (RFC 1112), includes the broadcast address
+        "64:ff9b::/96",  # NAT64 (RFC 6052), embeds an IPv4 address
+        "64:ff9b:1::/48",  # local-use NAT64 (RFC 8215)
+        "2001::/32",  # Teredo (RFC 4380), embeds IPv4 addresses
+        "2002::/16",  # 6to4 (RFC 3056), embeds an IPv4 address
+    )
+]
+
+
 def is_public_ip(ip: str) -> bool:
     try:
         ip_obj = ipaddress.ip_address(ip)
-        return not (
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-        )
     except ValueError:
         return False
+    # An IPv4-mapped IPv6 address (::ffff:a.b.c.d) connects to the IPv4 address
+    # it embeds, so classify that address instead.
+    ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
+    if any(
+        ip_obj.version == network.version and ip_obj in network
+        for network in _NON_PUBLIC_NETWORKS
+    ):
+        return False
+    return ip_obj.is_global and not (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
 
 
 def matches_domain_whitelist(hostname: str, domain_whitelist: list[str]) -> bool:
@@ -112,7 +140,7 @@ class AsyncSecureTransport(httpx2.AsyncHTTPTransport):
         new_url = original_url.copy_with(host=self.verified_ip)
         request.url = new_url
         request.headers['Host'] = original_host
-        request.extensions = {"sni_hostname": original_host}
+        request.extensions = {**request.extensions, "sni_hostname": original_host}
         return await super().handle_async_request(request)
 
 async def get(
