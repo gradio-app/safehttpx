@@ -25,10 +25,10 @@ $ mamba install safehttpx -c conda-forge
 ```
 
 > [!NOTE]
-> Starting with v0.2.0, `safehttpx` is built on [`httpx2`](https://github.com/pydantic/httpx2): it depends on `httpx2`, `safehttpx.get()` returns an `httpx2.Response`, and custom transports must be `httpx2` transports. If you need to use `httpx` instead, pin `safehttpx` to v0.1.7 or earlier:
+> Starting with v0.2.0, `safehttpx` is built on [`httpx2`](https://github.com/pydantic/httpx2): it depends on `httpx2`, `safehttpx.get()` returns an `httpx2.Response`, and custom transports must be `httpx2` transports. If you need to use `httpx` instead, use v0.1.8 or a later v0.1.x release, which includes the backported SSRF fixes:
 >
 > ```bash
-> $ pip install "safehttpx<=0.1.7"
+> $ pip install "safehttpx>=0.1.8,<0.2.0"
 > ```
 
 ### Basic Usage

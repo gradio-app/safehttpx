@@ -16,7 +16,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "httpx2>=2.0.0,<3",
+    "httpx2>=2.12.0,<3",
 ]
 dynamic = ["version"]
 
