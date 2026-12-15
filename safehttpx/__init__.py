@@ -1,9 +1,11 @@
 import asyncio
+import concurrent.futures
 from contextlib import AsyncExitStack, ExitStack
 import ipaddress
 from pathlib import Path
 import socket
 import os
+import time
 from functools import lru_cache, wraps
 from typing import Any, Awaitable, Callable, Coroutine, Literal, T, Tuple
 from urllib.parse import quote
@@ -126,13 +128,50 @@ def resolve_hostname_google(hostname: str) -> tuple[str, ...]:
             return ()
 
 
-def validate_url(hostname: str) -> str:
+# Used when the caller does not give a connect timeout (same as the httpx default).
+DEFAULT_DNS_TIMEOUT = 5.0
+
+# A blocking getaddrinfo() call cannot be interrupted, so a slow name keeps its
+# thread busy until the system resolver gives up. Resolving in a small pool of our
+# own keeps slow names from using up the default executor shared with the rest of
+# the application, and limits how many lookups we send to the system resolver.
+_dns_executor = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="safehttpx-dns")
+
+
+def _dns_timeout(timeout: Any) -> float:
+    if isinstance(timeout, (int, float, tuple, httpx2.Timeout)):
+        timeout = httpx2.Timeout(timeout).connect
+    else:
+        timeout = None
+    return DEFAULT_DNS_TIMEOUT if timeout is None else timeout
+
+
+def _resolution_timeout(hostname: str, timeout: float) -> ValueError:
+    return ValueError(f"Timed out after {timeout}s resolving hostname {hostname}")
+
+
+def _resolve_in_pool(
+    hostname: str, deadline: float, timeout: float, func: Callable[..., T], *args: Any
+) -> T:
+    future = _dns_executor.submit(func, *args)
+    try:
+        return future.result(timeout=max(0.0, deadline - time.monotonic()))
+    except concurrent.futures.TimeoutError as e:
+        future.cancel()
+        raise _resolution_timeout(hostname, timeout) from e
+
+
+def validate_url(hostname: str, timeout: float = DEFAULT_DNS_TIMEOUT) -> str:
     """
     Synchronous version of `async_validate_url`. Returns a public IP address that
-    `hostname` resolves to, or raises a ValueError if there is none.
+    `hostname` resolves to, or raises a ValueError if there is none or if the
+    resolution takes longer than `timeout` seconds.
     """
+    deadline = time.monotonic() + timeout
     try:
-        addrinfo = socket.getaddrinfo(hostname, None)
+        addrinfo = _resolve_in_pool(
+            hostname, deadline, timeout, socket.getaddrinfo, hostname, None
+        )
     except socket.gaierror as e:
         raise ValueError(f"Unable to resolve hostname {hostname}: {e}") from e
 
@@ -141,26 +180,42 @@ def validate_url(hostname: str) -> str:
         if family in (socket.AF_INET, socket.AF_INET6) and is_public_ip(ip_address):
             return ip_address
 
-    for ip_address in resolve_hostname_google(hostname):
+    for ip_address in _resolve_in_pool(
+        hostname, deadline, timeout, resolve_hostname_google, hostname
+    ):
         if is_public_ip(ip_address):
             return ip_address
 
     raise ValueError(f"Hostname {hostname} failed validation")
 
 
-async def async_validate_url(hostname: str) -> str:
+async def async_validate_url(hostname: str, timeout: float = DEFAULT_DNS_TIMEOUT) -> str:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
     try:
-        loop = asyncio.get_event_loop()
-        addrinfo = await loop.getaddrinfo(hostname, None)
+        addrinfo = await asyncio.wait_for(
+            loop.run_in_executor(_dns_executor, socket.getaddrinfo, hostname, None),
+            timeout,
+        )
     except socket.gaierror as e:
         raise ValueError(f"Unable to resolve hostname {hostname}: {e}") from e
+    except asyncio.TimeoutError as e:
+        raise _resolution_timeout(hostname, timeout) from e
 
     for family, _, _, _, sockaddr in addrinfo:
         ip_address = sockaddr[0]
         if family in (socket.AF_INET, socket.AF_INET6) and is_public_ip(ip_address):
             return ip_address
 
-    for ip_address in await async_resolve_hostname_google(hostname):
+    try:
+        # The lookup task is cached and shared, so it must not be cancelled here.
+        google_ips = await asyncio.wait_for(
+            asyncio.shield(async_resolve_hostname_google(hostname)),
+            max(0.0, deadline - loop.time()),
+        )
+    except asyncio.TimeoutError as e:
+        raise _resolution_timeout(hostname, timeout) from e
+    for ip_address in google_ips:
         if is_public_ip(ip_address):
             return ip_address
 
@@ -300,7 +355,9 @@ async def get(
         unvalidated_client = None
         for _ in range(max_redirects + 1):
             if _needs_validation(current_url.host, domain_whitelist, _transport):
-                verified_ip = await async_validate_url(current_url.host)
+                verified_ip = await async_validate_url(
+                    current_url.host, timeout=_dns_timeout(kwargs.get("timeout"))
+                )
                 client = await stack.enter_async_context(
                     httpx2.AsyncClient(transport=AsyncSecureTransport(verified_ip))
                 )
@@ -351,7 +408,9 @@ def get_sync(
         unvalidated_client = None
         for _ in range(max_redirects + 1):
             if _needs_validation(current_url.host, domain_whitelist, _transport):
-                verified_ip = validate_url(current_url.host)
+                verified_ip = validate_url(
+                    current_url.host, timeout=_dns_timeout(kwargs.get("timeout"))
+                )
                 client = stack.enter_context(
                     httpx2.Client(transport=SecureTransport(verified_ip))
                 )
