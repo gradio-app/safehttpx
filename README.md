@@ -25,11 +25,13 @@ $ mamba install safehttpx -c conda-forge
 ```
 
 > [!NOTE]
-> Starting with v0.2.0, `safehttpx` is built on [`httpx2`](https://github.com/pydantic/httpx2): it depends on `httpx2`, `safehttpx.get()` returns an `httpx2.Response`, and custom transports must be `httpx2` transports. If you need to use `httpx` instead, pin `safehttpx` to v0.1.7 or earlier:
+> Starting with v0.2.0, `safehttpx` is built on [`httpx2`](https://github.com/pydantic/httpx2): it depends on `httpx2`, `safehttpx.get()` returns an `httpx2.Response`, and custom transports must be `httpx2` transports. If you need to use `httpx` instead, use v0.1.8 or a later v0.1.x release, which includes the backported SSRF fixes:
 >
 > ```bash
-> $ pip install "safehttpx<=0.1.7"
+> $ pip install "safehttpx>=0.1.8,<0.2.0"
 > ```
+>
+> The v0.1.x line does not include every protection of v0.2.x: with `httpx`, `max_bytes` limits the size of the decoded body, but a small compressed response can still be expanded into a much larger buffer in memory before that limit is checked. This is the problem that [CVE-2026-84382](https://github.com/advisories/GHSA-8xx6-hgc6-gc2m) fixes in `httpx2`. Use v0.2.3 or later to fetch from hosts that you do not trust.
 
 ### Basic Usage
 
