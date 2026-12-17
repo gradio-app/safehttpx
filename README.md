@@ -30,6 +30,8 @@ $ mamba install safehttpx -c conda-forge
 > ```bash
 > $ pip install "safehttpx>=0.1.8,<0.2.0"
 > ```
+>
+> The v0.1.x line does not include every protection of v0.2.x: with `httpx`, `max_bytes` limits the size of the decoded body, but a small compressed response can still be expanded into a much larger buffer in memory before that limit is checked. This is the problem that [CVE-2026-84382](https://github.com/advisories/GHSA-8xx6-hgc6-gc2m) fixes in `httpx2`. Use v0.2.3 or later to fetch from hosts that you do not trust.
 
 ### Basic Usage
 
