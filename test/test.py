@@ -281,12 +281,12 @@ def local_server(monkeypatch):
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
 
-    def fake_validate(hostname):
+    def fake_validate(hostname, timeout=None):
         if hostname in ("public.test", "other.test"):
             return "127.0.0.1"
         raise ValueError(f"Hostname {hostname} failed validation")
 
-    async def fake_async_validate(hostname):
+    async def fake_async_validate(hostname, timeout=None):
         return fake_validate(hostname)
 
     monkeypatch.setattr(safehttpx, "validate_url", fake_validate)
@@ -413,3 +413,62 @@ def test_client_timeout_kept_sync():
         done.set()
         server.shutdown()
         server.server_close()
+
+
+@pytest.fixture
+def hanging_resolver(monkeypatch):
+    """Makes the system resolver hang until the test ends."""
+    release = threading.Event()
+
+    def hanging_getaddrinfo(*args, **kwargs):
+        release.wait(30)
+        raise OSError("resolver released")
+
+    monkeypatch.setattr(safehttpx.socket, "getaddrinfo", hanging_getaddrinfo)
+    try:
+        yield
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_dns_resolution_uses_client_timeout(hanging_resolver):
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    with pytest.raises(ValueError, match="Timed out"):
+        await asyncio.wait_for(
+            safehttpx.get("http://slow-0.example.com/", timeout=0.5), timeout=5
+        )
+    assert loop.time() - start < 2
+
+
+@pytest.mark.asyncio
+async def test_slow_names_do_not_exhaust_default_executor(hanging_resolver):
+    names = [f"http://slow-{i}.example.com/" for i in range(100)]
+    results = await asyncio.wait_for(
+        asyncio.gather(
+            *(safehttpx.get(name, timeout=0.5) for name in names),
+            return_exceptions=True,
+        ),
+        timeout=10,
+    )
+    assert all(isinstance(result, ValueError) for result in results)
+    # The default executor of the event loop is still free for other work.
+    loop = asyncio.get_running_loop()
+    assert await asyncio.wait_for(loop.run_in_executor(None, lambda: 42), 1) == 42
+
+
+def test_get_sync_dns_resolution_uses_client_timeout(hanging_resolver):
+    outcome = []
+
+    def call():
+        try:
+            safehttpx.get_sync("http://slow-sync.example.com/", timeout=0.5)
+        except Exception as e:
+            outcome.append(e)
+
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    thread.join(2)
+    assert not thread.is_alive(), "DNS resolution was not bounded by the timeout"
+    assert isinstance(outcome[0], ValueError) and "Timed out" in str(outcome[0])

@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 from contextlib import AsyncExitStack, ExitStack
 import ipaddress
 from pathlib import Path
@@ -126,11 +127,25 @@ def resolve_hostname_google(hostname: str) -> tuple[str, ...]:
             return ()
 
 
-def validate_url(hostname: str) -> str:
-    """
-    Synchronous version of `async_validate_url`. Returns a public IP address that
-    `hostname` resolves to, or raises a ValueError if there is none.
-    """
+# Used when the caller does not give a connect timeout (same as the httpx default).
+DEFAULT_DNS_TIMEOUT = 5.0
+
+# A blocking getaddrinfo() call cannot be interrupted, so a slow name keeps its
+# thread busy until the system resolver gives up. Resolving in a small pool of our
+# own keeps slow names from using up the default executor shared with the rest of
+# the application, and limits how many lookups we send to the system resolver.
+_dns_executor = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="safehttpx-dns")
+
+
+def _dns_timeout(timeout: Any) -> float:
+    if isinstance(timeout, (int, float, tuple, httpx2.Timeout)):
+        connect = httpx2.Timeout(timeout).connect
+        if connect is not None:
+            return connect
+    return DEFAULT_DNS_TIMEOUT
+
+
+def _resolve(hostname: str) -> str:
     try:
         addrinfo = socket.getaddrinfo(hostname, None)
     except socket.gaierror as e:
@@ -148,10 +163,26 @@ def validate_url(hostname: str) -> str:
     raise ValueError(f"Hostname {hostname} failed validation")
 
 
-async def async_validate_url(hostname: str) -> str:
+def validate_url(hostname: str, timeout: float = DEFAULT_DNS_TIMEOUT) -> str:
+    """
+    Synchronous version of `async_validate_url`. Returns a public IP address that
+    `hostname` resolves to, or raises a ValueError if there is none or if the
+    resolution takes longer than `timeout` seconds.
+    """
+    future = _dns_executor.submit(_resolve, hostname)
     try:
-        loop = asyncio.get_event_loop()
-        addrinfo = await loop.getaddrinfo(hostname, None)
+        return future.result(timeout=timeout)
+    except concurrent.futures.TimeoutError as e:
+        future.cancel()
+        raise ValueError(f"Timed out after {timeout}s resolving hostname {hostname}") from e
+
+
+async def _async_resolve(hostname: str) -> str:
+    loop = asyncio.get_running_loop()
+    try:
+        addrinfo = await loop.run_in_executor(
+            _dns_executor, socket.getaddrinfo, hostname, None
+        )
     except socket.gaierror as e:
         raise ValueError(f"Unable to resolve hostname {hostname}: {e}") from e
 
@@ -160,11 +191,19 @@ async def async_validate_url(hostname: str) -> str:
         if family in (socket.AF_INET, socket.AF_INET6) and is_public_ip(ip_address):
             return ip_address
 
-    for ip_address in await async_resolve_hostname_google(hostname):
+    # The lookup task is cached and shared, so a timeout must not cancel it.
+    for ip_address in await asyncio.shield(async_resolve_hostname_google(hostname)):
         if is_public_ip(ip_address):
             return ip_address
 
     raise ValueError(f"Hostname {hostname} failed validation")
+
+
+async def async_validate_url(hostname: str, timeout: float = DEFAULT_DNS_TIMEOUT) -> str:
+    try:
+        return await asyncio.wait_for(_async_resolve(hostname), timeout)
+    except asyncio.TimeoutError as e:
+        raise ValueError(f"Timed out after {timeout}s resolving hostname {hostname}") from e
 
 
 def _pin_request_to_ip(request: httpx2.Request, verified_ip: str) -> httpx2.URL:
@@ -296,11 +335,12 @@ async def get(
     - **kwargs: Additional keyword arguments to pass to the httpx2.AsyncClient.get() function.
     """
     current_url = _parse_url(url)
+    dns_timeout = _dns_timeout(kwargs.get("timeout"))
     async with AsyncExitStack() as stack:
         unvalidated_client = None
         for _ in range(max_redirects + 1):
             if _needs_validation(current_url.host, domain_whitelist, _transport):
-                verified_ip = await async_validate_url(current_url.host)
+                verified_ip = await async_validate_url(current_url.host, dns_timeout)
                 client = await stack.enter_async_context(
                     httpx2.AsyncClient(transport=AsyncSecureTransport(verified_ip))
                 )
@@ -347,11 +387,12 @@ def get_sync(
     httpx2.Client.get() function.
     """
     current_url = _parse_url(url)
+    dns_timeout = _dns_timeout(kwargs.get("timeout"))
     with ExitStack() as stack:
         unvalidated_client = None
         for _ in range(max_redirects + 1):
             if _needs_validation(current_url.host, domain_whitelist, _transport):
-                verified_ip = validate_url(current_url.host)
+                verified_ip = validate_url(current_url.host, dns_timeout)
                 client = stack.enter_context(
                     httpx2.Client(transport=SecureTransport(verified_ip))
                 )
