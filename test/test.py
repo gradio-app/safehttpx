@@ -441,6 +441,59 @@ def test_secure_transport_requires_an_ip():
     assert safehttpx.AsyncSecureTransport(["8.8.8.8", "1.1.1.1"]).verified_ip == "8.8.8.8"
 
 
+def test_ips_to_try_alternates_address_families():
+    v4, v6 = ["8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1"], ["2001:4860:4860::8888", "2001:4860:4860::8844"]
+    assert safehttpx._ips_to_try(v4) == v4[:3]
+    assert safehttpx._ips_to_try(v6 + v4) == [v6[0], v4[0], v6[1]]
+    assert safehttpx._ips_to_try(v4 + v6) == [v4[0], v6[0], v4[1]]
+    assert safehttpx._ips_to_try(v4[:1]) == v4[:1]
+
+
+def test_connect_timeout_is_shared_between_ips(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(safehttpx.time, "monotonic", lambda: now[0])
+    timeout = httpx2.Timeout(5, connect=3).as_dict()
+    request = httpx2.Request("GET", "https://example.com/", extensions={"timeout": timeout})
+    attempts = safehttpx._PinnedAttempts(request, ["8.8.8.8", "8.8.4.4", "1.1.1.1"])
+
+    attempts.prepare(0)
+    assert request.url.host == "8.8.8.8"
+    assert request.extensions["sni_hostname"] == "example.com"
+    assert request.extensions["timeout"] == {**timeout, "connect": 1}
+    now[0] += 1
+    attempts.prepare(1)
+    assert request.extensions["timeout"]["connect"] == 1
+    # An address that fails at once leaves its share of the time to the next one.
+    attempts.prepare(2)
+    assert request.extensions["timeout"]["connect"] == 2
+
+    attempts.restore()
+    assert request.url == "https://example.com/"
+    assert request.extensions["timeout"] == timeout
+
+    # A single address keeps the connect timeout of the request, and no timeout stays so.
+    for ips, extensions in ((["8.8.8.8"], {"timeout": timeout}), (["8.8.8.8", "8.8.4.4"], {})):
+        request = httpx2.Request("GET", "https://example.com/", extensions=extensions)
+        safehttpx._PinnedAttempts(request, ips).prepare(0)
+        assert request.extensions.get("timeout") == extensions.get("timeout")
+
+
+def test_next_ip_is_not_tried_once_the_request_is_being_sent(local_server):
+    port = httpx2.URL(local_server).port
+    reads = []
+
+    def body():
+        reads.append(1)
+        raise httpx2.ConnectError("the source of the upload is unreachable")
+        yield b""
+
+    transport = safehttpx.SecureTransport(["127.0.0.1", "127.0.0.1"])
+    with httpx2.Client(transport=transport) as client:
+        with pytest.raises(httpx2.ConnectError, match="source of the upload"):
+            client.post(f"http://public.test:{port}/ok", content=body())
+    assert reads == [1]
+
+
 def _addrinfo(*ips):
     return [
         (socket.AF_INET6 if ":" in ip else socket.AF_INET, None, None, "", (ip, 0))
@@ -459,15 +512,30 @@ def test_resolve_public_ips_keeps_order_and_drops_non_public(monkeypatch):
 def google_dns(monkeypatch):
     """Replaces Google DNS with a local stand-in and records the lookups it gets."""
     safehttpx._google_dns_cache.clear()
-    state = {"calls": [], "fail": False, "answers": [], "now": 1000.0}
+    state = {
+        "calls": [],
+        "fail": False,
+        "answers": [],
+        "now": 1000.0,
+        # Per record type ("A" or "AAAA"): the HTTP status code, the DNS status and
+        # how long the lookup takes.
+        "http_status": {},
+        "dns_status": {},
+        "delay": {},
+    }
 
     def respond(request):
         state["calls"].append(dict(request.url.params))
         if state["fail"]:
             raise httpx2.ConnectError("Google DNS is unreachable")
-        record_type = {"A": 1, "AAAA": 28}[request.url.params["type"]]
+        name = request.url.params["type"]
+        state["now"] += state["delay"].get(name, 0)
+        record_type = {"A": 1, "AAAA": 28}[name]
         answers = [a for a in state["answers"] if a["type"] in (record_type, 5)]
-        return httpx2.Response(200, json={"Status": 0, "Answer": answers})
+        return httpx2.Response(
+            state["http_status"].get(name, 200),
+            json={"Status": state["dns_status"].get(name, 0), "Answer": answers},
+        )
 
     real_client, real_async_client = httpx2.Client, httpx2.AsyncClient
     monkeypatch.setattr(
@@ -505,10 +573,11 @@ def test_google_dns_answer_is_cached_until_its_ttl(google_dns, resolve):
     assert resolve("a.test") == ["8.8.8.8", "2001:4860:4860::8888"]
     assert len(google_dns["calls"]) == 2
 
-    google_dns["now"] += 59
+    google_dns["now"] += 29
     assert resolve("a.test") == ["8.8.8.8", "2001:4860:4860::8888"]
     assert len(google_dns["calls"]) == 2
 
+    # The CNAME has the shortest TTL of the chain, so the answer expires with it.
     google_dns["answers"] = [{"name": "a.test.", "type": 1, "TTL": 60, "data": "1.1.1.1"}]
     google_dns["now"] += 2
     assert resolve("a.test") == ["1.1.1.1"]
@@ -529,6 +598,69 @@ def test_failed_google_dns_lookup_is_not_cached(google_dns, resolve):
     assert resolve("a.test") == []
     google_dns["fail"] = False
     assert resolve("a.test") == ["8.8.8.8"]
+
+
+@pytest.mark.parametrize("failure", [{"dns_status": {"A": 2, "AAAA": 2}}, {"http_status": {"A": 500, "AAAA": 500}}])
+def test_google_dns_error_response_is_not_cached(google_dns, resolve, failure):
+    # Google DNS reports a DNS failure such as SERVFAIL with HTTP 200.
+    google_dns["answers"] = [{"name": "a.test.", "type": 1, "TTL": 60, "data": "8.8.8.8"}]
+    google_dns.update(failure)
+    assert resolve("a.test") == []
+    assert safehttpx._google_dns_cache == {}
+    google_dns.update({"dns_status": {}, "http_status": {}})
+    assert resolve("a.test") == ["8.8.8.8"]
+
+
+@pytest.mark.parametrize("failure", [{"dns_status": {"AAAA": 2}}, {"http_status": {"AAAA": 500}}])
+def test_google_dns_answer_is_kept_but_not_cached_when_one_family_fails(google_dns, resolve, failure):
+    google_dns["answers"] = [
+        {"name": "a.test.", "type": 1, "TTL": 60, "data": "8.8.8.8"},
+        {"name": "a.test.", "type": 28, "TTL": 60, "data": "2001:4860:4860::8888"},
+    ]
+    google_dns.update(failure)
+    assert resolve("a.test") == ["8.8.8.8"]
+    assert safehttpx._google_dns_cache == {}
+    google_dns.update({"dns_status": {}, "http_status": {}})
+    assert resolve("a.test") == ["8.8.8.8", "2001:4860:4860::8888"]
+    assert "a.test" in safehttpx._google_dns_cache
+
+
+@pytest.mark.parametrize("answers", [[], [{"name": "a.test.", "type": 1, "TTL": 60, "data": "192.168.0.1"}]])
+def test_google_dns_answer_without_public_address_is_not_cached(google_dns, resolve, answers):
+    google_dns["answers"] = answers
+    assert resolve("a.test") == [a["data"] for a in answers]
+    assert safehttpx._google_dns_cache == {}
+    google_dns["answers"] = [{"name": "a.test.", "type": 1, "TTL": 60, "data": "8.8.8.8"}]
+    assert resolve("a.test") == ["8.8.8.8"]
+
+
+def test_google_dns_ttl_starts_when_each_answer_arrives(google_dns):
+    google_dns["answers"] = [
+        {"name": "a.test.", "type": 1, "TTL": 10, "data": "8.8.8.8"},
+        {"name": "a.test.", "type": 28, "TTL": 60, "data": "2001:4860:4860::8888"},
+    ]
+    # The A answer arrives at 1000 and is valid until 1010, the AAAA one at 1004.
+    google_dns["delay"] = {"AAAA": 4}
+    safehttpx.resolve_hostname_google("a.test")
+    assert safehttpx._google_dns_cache["a.test"][0] == 1010
+
+    # An answer that expired while the other lookup was running is not cached.
+    safehttpx._google_dns_cache.clear()
+    google_dns["delay"] = {"AAAA": 11}
+    assert safehttpx.resolve_hostname_google("a.test") == ("8.8.8.8", "2001:4860:4860::8888")
+    assert safehttpx._google_dns_cache == {}
+
+
+def test_concurrent_google_dns_lookups_share_one_lookup(google_dns):
+    google_dns["answers"] = [{"name": "a.test.", "type": 1, "TTL": 60, "data": "8.8.8.8"}]
+
+    async def main():
+        lookups = [safehttpx.async_resolve_hostname_google("a.test") for _ in range(20)]
+        return await asyncio.gather(*lookups)
+
+    assert asyncio.run(main()) == [["8.8.8.8"]] * 20
+    assert len(google_dns["calls"]) == 2
+    assert safehttpx._pending_google_lookups == {}
 
 
 def test_google_dns_cache_is_bounded(google_dns, monkeypatch):

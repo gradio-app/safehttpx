@@ -106,9 +106,16 @@ await sh.get("https://huggingface.co", max_bytes=10 * 1024 * 1024)
 
 ### DNS Resolution
 
-A hostname is resolved with the local resolver first. Only if that returns no public address is Google DNS asked, which covers servers whose own DNS maps public hostnames to internal addresses. Answers from Google DNS are cached for their TTL (at most 5 minutes), and failed lookups are not cached.
+A hostname is resolved with the local resolver first. Only if that returns no public address is Google DNS asked, which covers servers whose own DNS maps public hostnames to internal addresses. An answer from Google DNS that has a public address is cached until the first of its records expires (at most 5 minutes). Failed lookups, and answers without a public address, are not cached.
 
-If a hostname has several public IP addresses, `sh.get()` and `sh.get_sync()` try up to three of them in order until a connection can be made, so one unreachable address does not fail the request.
+If a hostname has several public IP addresses, `sh.get()` and `sh.get_sync()` try up to three of them until a connection can be made, so one unreachable address does not fail the request. The resolver's first choice is tried first, then IPv4 and IPv6 addresses alternate. The connect timeout of the request covers all of the attempts together.
+
+`sh.validate_url()` and `sh.async_validate_url()` return only the first public address. If you build your own client on top of `sh.SecureTransport` or `sh.AsyncSecureTransport`, pass a list of addresses to get the same fallback:
+
+```py
+ips = await sh.async_resolve_public_ips("huggingface.co")
+transport = sh.AsyncSecureTransport(ips[:3])
+```
 
 ### Custom Transports (Advanced)
 
