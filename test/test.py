@@ -428,6 +428,25 @@ def test_max_bytes_only_accepts_encodings_it_can_limit(local_server, fetch):
     assert "gzip" in fetch(f"{local_server}/headers").json()["accept-encoding"]
 
 
+def test_max_bytes_with_a_transport_that_returns_a_loaded_body():
+    def respond(request):
+        return httpx.Response(200, headers={"content-encoding": "gzip"}, content=gzip.compress(BODY))
+
+    for limit in (len(BODY) - 1, len(BODY)):
+        calls = [
+            lambda: safehttpx.get_sync("http://example.com/", _transport=httpx.MockTransport(respond), max_bytes=limit),
+            lambda: asyncio.run(
+                safehttpx.get("http://example.com/", _transport=httpx.MockTransport(respond), max_bytes=limit)
+            ),
+        ]
+        for call in calls:
+            if limit < len(BODY):
+                with pytest.raises(ValueError, match="larger than the limit"):
+                    call()
+            else:
+                assert call().content == BODY
+
+
 def test_max_bytes_applies_after_redirect(local_server, fetch):
     with pytest.raises(ValueError, match="larger than the limit"):
         fetch(f"{local_server}/redirect-relative", follow_redirects=True, max_bytes=10)

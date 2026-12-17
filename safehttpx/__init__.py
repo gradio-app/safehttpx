@@ -587,6 +587,11 @@ async def get(
                 await response.aread()
             else:
                 _check_content_length(response, max_bytes)
+                if hasattr(response, "_content"):
+                    # A custom transport returned a body that is already in memory.
+                    if len(response.content) > max_bytes:
+                        raise _too_large(max_bytes)
+                    return response
                 body = _BoundedBody(response, max_bytes)
                 async for chunk in response.aiter_raw():
                     body.feed(chunk)
@@ -638,6 +643,11 @@ def get_sync(
                 response.read()
             else:
                 _check_content_length(response, max_bytes)
+                if hasattr(response, "_content"):
+                    # A custom transport returned a body that is already in memory.
+                    if len(response.content) > max_bytes:
+                        raise _too_large(max_bytes)
+                    return response
                 body = _BoundedBody(response, max_bytes)
                 for chunk in response.iter_raw():
                     body.feed(chunk)
