@@ -117,6 +117,20 @@ ips = await sh.async_resolve_public_ips("huggingface.co")
 transport = sh.AsyncSecureTransport(ips[:3])
 ```
 
+The resolution is bounded by the connect timeout of the request, or by
+`sh.DEFAULT_DNS_TIMEOUT` (5 seconds) when the request has none. A hostname that takes
+longer raises a `sh.DNSResolutionTimeout`, a subclass of `ValueError`, so the request
+fails closed. This limit also applies to a request made with `timeout=None`, because a
+name the resolver never answers would otherwise hold the caller indefinitely. The
+resolution helpers take the same limit as a `timeout` argument.
+
+Lookups run in a thread pool of safehttpx's own, of `sh.DNS_MAX_CONCURRENT_LOOKUPS`
+threads, so a slow hostname does not use up the default executor that the rest of the
+application shares. A blocking `getaddrinfo()` call cannot be interrupted, so its
+thread stays busy until the system resolver gives up, even after the caller has timed
+out. While that many hostnames are slow, the lookups of healthy hostnames wait in the
+queue and time out as well.
+
 ### Custom Transports (Advanced)
 
 If you know what you are doing, and what to pass in a custom instance of
