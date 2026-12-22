@@ -1,8 +1,11 @@
 import asyncio
+import concurrent.futures
 import gzip
 import json
+import os
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx2
@@ -283,7 +286,7 @@ def local_server(monkeypatch):
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
 
-    def fake_resolve(hostname):
+    def fake_resolve(hostname, timeout=None):
         if hostname in ("public.test", "other.test"):
             return ["127.0.0.1"]
         if hostname == "fallback.test":
@@ -291,7 +294,7 @@ def local_server(monkeypatch):
             return ["127.0.0.2", "127.0.0.1"]
         raise ValueError(f"Hostname {hostname} failed validation")
 
-    async def fake_async_resolve(hostname):
+    async def fake_async_resolve(hostname, timeout=None):
         return fake_resolve(hostname)
 
     monkeypatch.setattr(safehttpx, "resolve_public_ips", fake_resolve)
@@ -694,3 +697,84 @@ def test_hostname_resolved_through_google_dns(google_dns):
     google_dns["answers"] = [{"name": "b.test.", "type": 1, "TTL": 60, "data": "192.168.0.1"}]
     with pytest.raises(ValueError, match=FAILED_VALIDATION_ERR_MESSAGE):
         safehttpx.resolve_public_ips("b.test")
+
+
+@pytest.fixture
+def hanging_resolver(monkeypatch):
+    """Makes the system resolver hang until the test ends."""
+    release = threading.Event()
+
+    def hanging_getaddrinfo(*args, **kwargs):
+        release.wait(30)
+        raise OSError("resolver released")
+
+    monkeypatch.setattr(socket, "getaddrinfo", hanging_getaddrinfo)
+    try:
+        yield
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_dns_resolution_uses_client_timeout(hanging_resolver):
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    with pytest.raises(safehttpx.DNSResolutionTimeout):
+        await asyncio.wait_for(safehttpx.get("http://slow-0.example.com/", timeout=0.5), timeout=5)
+    assert loop.time() - start < 2
+
+
+@pytest.mark.asyncio
+async def test_slow_names_do_not_exhaust_default_executor(hanging_resolver):
+    names = [f"http://slow-{i}.example.com/" for i in range(100)]
+    results = await asyncio.wait_for(
+        asyncio.gather(*(safehttpx.get(name, timeout=0.5) for name in names), return_exceptions=True),
+        timeout=10,
+    )
+    assert all(isinstance(result, safehttpx.DNSResolutionTimeout) for result in results)
+    # The default executor of the event loop is still free for other work.
+    loop = asyncio.get_running_loop()
+    assert await asyncio.wait_for(loop.run_in_executor(None, lambda: 42), 1) == 42
+
+
+def test_get_sync_dns_resolution_uses_client_timeout(hanging_resolver):
+    outcome = []
+
+    def call():
+        try:
+            safehttpx.get_sync("http://slow-sync.example.com/", timeout=0.5)
+        except Exception as e:
+            outcome.append(e)
+
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    thread.join(2)
+    assert not thread.is_alive(), "DNS resolution was not bounded by the timeout"
+    assert isinstance(outcome[0], safehttpx.DNSResolutionTimeout)
+
+
+@pytest.mark.parametrize("timeout", [None, httpx2.Timeout(None)])
+def test_dns_resolution_is_bounded_without_a_client_timeout(hanging_resolver, timeout):
+    start = time.monotonic()
+    with pytest.raises(safehttpx.DNSResolutionTimeout):
+        safehttpx.resolve_public_ips("slow-default.example.com", timeout=safehttpx._dns_timeout(timeout))
+    elapsed = time.monotonic() - start
+    assert safehttpx.DEFAULT_DNS_TIMEOUT <= elapsed < safehttpx.DEFAULT_DNS_TIMEOUT + 2
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="fork() is not available on this platform")
+def test_dns_resolution_works_after_a_fork(monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: _addrinfo("8.8.8.8"))
+    # Leave the pool of the parent with idle threads, which the child does not inherit.
+    hostnames = [f"parent-{index}.test" for index in range(8)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(hostnames)) as callers:
+        list(callers.map(safehttpx.resolve_public_ips, hostnames))
+
+    pid = os.fork()
+    if pid == 0:
+        try:
+            resolved = safehttpx.resolve_public_ips("child.test", timeout=5) == ["8.8.8.8"]
+        except BaseException:
+            resolved = False
+        os._exit(0 if resolved else 1)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0, "DNS resolution broke in the forked child"

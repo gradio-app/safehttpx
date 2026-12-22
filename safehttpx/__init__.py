@@ -1,6 +1,8 @@
 import asyncio
+import concurrent.futures
 from contextlib import AsyncExitStack, ExitStack
 import ipaddress
+import os
 from pathlib import Path
 import socket
 import threading
@@ -216,12 +218,59 @@ def _public_ips(addrinfo: list) -> list[str]:
     return ips
 
 
-def resolve_public_ips(hostname: str) -> list[str]:
+# Used when the caller does not give a connect timeout (same as the httpx default).
+DEFAULT_DNS_TIMEOUT = 5.0
+
+# How many hostnames safehttpx resolves at the same time. A blocking getaddrinfo()
+# call cannot be interrupted, so a slow name keeps its thread until the system
+# resolver gives up, even after the caller has timed out. Resolving in a pool of our
+# own keeps those threads out of the default executor that the rest of the
+# application shares, but the pool is a limit of its own: while this many names are
+# slow, the lookups of healthy names wait in the queue and time out as well.
+DNS_MAX_CONCURRENT_LOOKUPS = 64
+
+
+class DNSResolutionTimeout(ValueError):
     """
-    Returns every public IP address that `hostname` resolves to, in the order the
-    resolver gave them, or raises a ValueError if there is none. The local resolver
-    is asked first, and Google DNS only if it returns no public address.
+    Raised when a hostname is not resolved within the timeout. It is a ValueError, as
+    a rejected hostname is, so that callers can tell a slow resolver from a hostname
+    that resolves to a non-public address.
     """
+
+
+def _new_dns_executor() -> concurrent.futures.ThreadPoolExecutor:
+    return concurrent.futures.ThreadPoolExecutor(
+        max_workers=DNS_MAX_CONCURRENT_LOOKUPS, thread_name_prefix="safehttpx-dns"
+    )
+
+
+_dns_executor = _new_dns_executor()
+
+if hasattr(os, "register_at_fork"):
+
+    def _replace_dns_executor_in_child() -> None:
+        # A forked child inherits the bookkeeping of the pool but none of its threads,
+        # so every lookup in it would wait for a worker that does not exist.
+        global _dns_executor
+        _dns_executor = _new_dns_executor()
+
+    os.register_at_fork(after_in_child=_replace_dns_executor_in_child)
+
+
+def _dns_timeout(timeout: Any) -> float:
+    """Returns the DNS timeout to use for a request made with this httpx `timeout`."""
+    if isinstance(timeout, (int, float, tuple, httpx2.Timeout)):
+        connect = httpx2.Timeout(timeout).connect
+        if connect is not None:
+            return connect
+    return DEFAULT_DNS_TIMEOUT
+
+
+def _resolution_timeout(hostname: str, timeout: float) -> DNSResolutionTimeout:
+    return DNSResolutionTimeout(f"Timed out after {timeout}s resolving hostname {hostname}")
+
+
+def _lookup_public_ips(hostname: str) -> list[str]:
     try:
         addrinfo = socket.getaddrinfo(hostname, None)
     except socket.gaierror as e:
@@ -235,11 +284,10 @@ def resolve_public_ips(hostname: str) -> list[str]:
     return ips
 
 
-async def async_resolve_public_ips(hostname: str) -> list[str]:
-    """Asynchronous version of `resolve_public_ips`."""
+async def _async_lookup_public_ips(hostname: str) -> list[str]:
+    loop = asyncio.get_event_loop()
     try:
-        loop = asyncio.get_event_loop()
-        addrinfo = await loop.getaddrinfo(hostname, None)
+        addrinfo = await loop.run_in_executor(_dns_executor, socket.getaddrinfo, hostname, None)
     except socket.gaierror as e:
         raise ValueError(f"Unable to resolve hostname {hostname}: {e}") from e
 
@@ -251,16 +299,42 @@ async def async_resolve_public_ips(hostname: str) -> list[str]:
     return ips
 
 
-def validate_url(hostname: str) -> str:
+def resolve_public_ips(hostname: str, timeout: float = DEFAULT_DNS_TIMEOUT) -> list[str]:
+    """
+    Returns every public IP address that `hostname` resolves to, in the order the
+    resolver gave them, or raises a ValueError if there is none. The local resolver
+    is asked first, and Google DNS only if it returns no public address.
+
+    `timeout` is the number of seconds that both steps together may take, and it
+    always applies: a request made with no timeout still gets the default one, so
+    that a slow name cannot hold the caller for as long as the system resolver takes.
+    """
+    future = _dns_executor.submit(_lookup_public_ips, hostname)
+    try:
+        return future.result(timeout=timeout)
+    except concurrent.futures.TimeoutError as e:
+        future.cancel()
+        raise _resolution_timeout(hostname, timeout) from e
+
+
+async def async_resolve_public_ips(hostname: str, timeout: float = DEFAULT_DNS_TIMEOUT) -> list[str]:
+    """Asynchronous version of `resolve_public_ips`."""
+    try:
+        return await asyncio.wait_for(_async_lookup_public_ips(hostname), timeout)
+    except asyncio.TimeoutError as e:
+        raise _resolution_timeout(hostname, timeout) from e
+
+
+def validate_url(hostname: str, timeout: float = DEFAULT_DNS_TIMEOUT) -> str:
     """
     Synchronous version of `async_validate_url`. Returns a public IP address that
     `hostname` resolves to, or raises a ValueError if there is none.
     """
-    return resolve_public_ips(hostname)[0]
+    return resolve_public_ips(hostname, timeout)[0]
 
 
-async def async_validate_url(hostname: str) -> str:
-    return (await async_resolve_public_ips(hostname))[0]
+async def async_validate_url(hostname: str, timeout: float = DEFAULT_DNS_TIMEOUT) -> str:
+    return (await async_resolve_public_ips(hostname, timeout))[0]
 
 
 def _as_ip_list(verified_ip: str | Sequence[str]) -> list[str]:
@@ -491,13 +565,19 @@ async def get(
     - max_redirects (int): The maximum number of redirects to follow.
     - max_bytes (int | None): If set, a ValueError is raised if the response body is larger than this many bytes, without reading the rest of the body.
     - **kwargs: Additional keyword arguments to pass to the httpx2.AsyncClient.get() function.
+
+    The DNS resolution of the SSRF check is bounded by the connect timeout of the
+    request, or by `DEFAULT_DNS_TIMEOUT` when there is none. A request made with
+    `timeout=None` therefore still gets that limit on its DNS resolution, and a
+    hostname that takes longer raises a `DNSResolutionTimeout`.
     """
     current_url = _parse_url(url)
+    dns_timeout = _dns_timeout(kwargs.get("timeout"))
     async with AsyncExitStack() as stack:
         unvalidated_client = None
         for _ in range(max_redirects + 1):
             if _needs_validation(current_url.host, domain_whitelist, _transport):
-                verified_ips = await async_resolve_public_ips(current_url.host)
+                verified_ips = await async_resolve_public_ips(current_url.host, timeout=dns_timeout)
                 client = await stack.enter_async_context(
                     httpx2.AsyncClient(transport=AsyncSecureTransport(_ips_to_try(verified_ips)))
                 )
@@ -544,11 +624,12 @@ def get_sync(
     httpx2.Client.get() function.
     """
     current_url = _parse_url(url)
+    dns_timeout = _dns_timeout(kwargs.get("timeout"))
     with ExitStack() as stack:
         unvalidated_client = None
         for _ in range(max_redirects + 1):
             if _needs_validation(current_url.host, domain_whitelist, _transport):
-                verified_ips = resolve_public_ips(current_url.host)
+                verified_ips = resolve_public_ips(current_url.host, timeout=dns_timeout)
                 client = stack.enter_context(
                     httpx2.Client(transport=SecureTransport(_ips_to_try(verified_ips)))
                 )
